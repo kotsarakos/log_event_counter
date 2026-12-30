@@ -1,22 +1,68 @@
-#!/bin/bash
-# Check if a log file argument is provided
+#!/usr/bin/env bash
+# Counts the events in a log file for each day.
+#
+# Each line counts as one event on the day it starts with. Two date formats
+# are understood, and a file may mix them:
+#   ISO 8601   2025-04-06 ...  or  2025-04-06T10:00:00 ...
+#   syslog     Apr  6 10:00:01 host ...   (no year, so these days sort by month)
+# Lines without a date at the start, such as blank lines, are skipped and the
+# number of them is reported on stderr.
+#
+# Output: one line per day, "<count> <day>", in date order.
+
+set -euo pipefail
+
+usage() {
+    echo "Usage: $(basename "$0") <log_file>..." >&2
+    echo "       Use - to read from standard input." >&2
+}
+
 if [ "$#" -eq 0 ]; then
-echo "Usage: $0 <file>"
-exit 1
+    usage
+    exit 1
 fi
-# Assign the value of the first command-line argument to the variable file
-file="$1"
-# Check if the log file exists
-if [ ! -f "$file" ]; then
-echo "The log file $file does not exist."
-exit 1
+
+if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    usage
+    exit 0
 fi
-# Use awk to extract the month and day, and count the occurrences for each day
-# awk '{print $1, $2}' "$file" extracts the first two columns from each line of the file
-# We use "|" pipe in order to 'sort' the outut
-# after we use again pipe for the sorted output this time in order to count the number of occurrences of
-#each unique line
-# finally we get the output via "|" pipe and we print the count and the first three columns.
-events_per_day=$(awk '{print $1, $2}' "$file" | sort | uniq -c | awk '{print $1, $2,$3}')
-# print the results
-echo "$events_per_day"
+
+# Check that every file exists before reading any of them
+for file in "$@"; do
+    if [ "$file" != "-" ] && [ ! -f "$file" ]; then
+        echo "The log file $file does not exist." >&2
+        exit 1
+    fi
+    if [ "$file" != "-" ] && [ ! -r "$file" ]; then
+        echo "The log file $file cannot be read." >&2
+        exit 1
+    fi
+done
+
+# awk turns each line into a sort key and the label to print, and counts them.
+# ISO dates sort as text. Syslog dates get a key of month number and day,
+# so Jan comes before Dec. sort puts the days in order, cut drops the key.
+awk '
+    BEGIN {
+        split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", names, " ")
+        for (i = 1; i <= 12; i++) month[names[i]] = i
+    }
+    { sub(/\r$/, "") }   # logs saved on Windows end their lines with CR
+    /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ {
+        day = substr($0, 1, 10)
+        key[day] = "0 " day
+        count[day]++
+        next
+    }
+    ($1 in month) && $2 ~ /^[0-9]+$/ {
+        day = $1 " " ($2 + 0)
+        key[day] = sprintf("1 %02d %02d", month[$1], $2)
+        count[day]++
+        next
+    }
+    { skipped++ }
+    END {
+        for (day in count) printf "%s\t%d %s\n", key[day], count[day], day
+        if (skipped) printf "%d line(s) without a date were skipped\n", skipped | "cat 1>&2"
+    }
+' "$@" | LC_ALL=C sort | cut -f2-
